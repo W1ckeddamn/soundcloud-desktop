@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>Sign in from browser</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 22px 24px 20px;
+    font: 13px/1.5 "Segoe UI", system-ui, sans-serif;
+    background: #121212;
+    color: #e6e6e6;
+  }
+  h1 { font-size: 17px; font-weight: 600; margin: 0 0 6px; }
+  p { margin: 0 0 12px; color: #b3b3b3; }
+  ol { margin: 0 0 14px; padding-left: 20px; }
+  li { margin-bottom: 4px; }
+  code {
+    font-family: Consolas, monospace;
+    background: #262626;
+    padding: 1px 5px;
+    border-radius: 3px;
+    color: #fff;
+  }
+  a { color: #ff7a2f; cursor: pointer; text-decoration: underline; }
+  label { display: block; font-weight: 600; margin-bottom: 6px; }
+  input {
+    width: 100%;
+    padding: 9px 10px;
+    border: 1px solid #3a3a3a;
+    border-radius: 6px;
+    background: #1e1e1e;
+    color: #fff;
+    font: 13px Consolas, monospace;
+    outline: none;
+  }
+  input:focus { border-color: #ff5500; }
+  .status { min-height: 20px; margin: 8px 0 12px; font-size: 12px; }
+  .status.error { color: #ff6b6b; }
+  .status.ok { color: #5fd38d; }
+  .status.busy { color: #b3b3b3; }
+  .buttons { display: flex; justify-content: flex-end; gap: 8px; }
+  button {
+    padding: 8px 16px;
+    border-radius: 6px;
+    border: 1px solid #3a3a3a;
+    background: #262626;
+    color: #e6e6e6;
+    font: inherit;
+    cursor: pointer;
+  }
+  button:hover { background: #303030; }
+  button.primary { background: #ff5500; border-color: #ff5500; color: #fff; font-weight: 600; }
+  button.primary:hover { background: #ff6a1f; }
+  button:disabled { opacity: .55; cursor: default; }
+  .note { font-size: 12px; color: #8c8c8c; margin-top: 14px; }
+</style>
+</head>
+<body>
+  <h1>Sign in from your browser</h1>
+  <p>Use this if Google refuses to sign in inside the app ("This browser or app may not be secure").</p>
+  <ol>
+    <li>Sign in on <a id="open-sc">soundcloud.com</a> in your normal browser (Chrome, Edge, Firefox).</li>
+    <li>Press <code>F12</code> and open <b>Application</b> (Firefox: <b>Storage</b>) → <b>Cookies</b> → <code>https://soundcloud.com</code>.</li>
+    <li>Find the cookie <code>oauth_token</code> and copy its <b>Value</b>.</li>
+    <li>Paste it below.</li>
+  </ol>
+
+  <label for="token">oauth_token</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="2-123456-123456789-AbCdEf...">
+  <div id="status" class="status"></div>
+
+  <div class="buttons">
+    <button id="cancel">Cancel</button>
+    <button id="submit" class="primary">Sign in</button>
+  </div>
+
+  <div class="note">The token is your SoundCloud session: treat it like a password and don't share it.
+    It is stored only in this app's local cookie storage. "Sign out" on soundcloud.com (or in the app) invalidates it.</div>
+
+  <script src="token-login.js"></script>
+</body>
+</html>

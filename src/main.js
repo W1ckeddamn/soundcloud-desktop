@@ -600,6 +600,158 @@ function setupAuthPopup(popupWin) {
   });
 }
 
+// ---------------------------------------------------------------------------
+// "Sign in from browser": import the SoundCloud session token (oauth_token cookie)
+// from the user's normal browser. Fallback for when Google blocks sign-in inside
+// the embedded browser ("This browser or app may not be secure").
+// ---------------------------------------------------------------------------
+let tokenLoginWindow = null;
+let lastSoundCloudClientId = '';
+
+// The SoundCloud web app sends ?client_id=... with every api-v2 request; remember it so
+// the token check below looks exactly like a request from the website itself.
+function rememberSoundCloudClientId(url) {
+  if (!url || !url.includes('api-v2.soundcloud.com')) return;
+  try {
+    const id = new URL(url).searchParams.get('client_id');
+    if (id) lastSoundCloudClientId = id;
+  } catch (e) {}
+}
+
+function normalizeSoundCloudToken(raw) {
+  let t = String(raw || '').trim();
+  t = t.replace(/^oauth_token\s*[=:]\s*/i, '');   // "oauth_token=..." copied with its name
+  t = t.replace(/^(authorization\s*:\s*)?oauth\s+/i, ''); // "Authorization: OAuth ..." header value
+  t = t.replace(/^["']|["';]$/g, '').trim();
+  return t;
+}
+
+async function verifySoundCloudToken(token) {
+  const url = new URL('https://api-v2.soundcloud.com/me');
+  if (lastSoundCloudClientId) url.searchParams.set('client_id', lastSoundCloudClientId);
+  try {
+    const res = await session.defaultSession.fetch(url.toString(), {
+      headers: { Authorization: `OAuth ${token}`, Accept: 'application/json' },
+      bypassCustomProtocolHandlers: true
+    });
+    if (res.status === 401 || res.status === 403) {
+      return { valid: false, error: 'SoundCloud rejected this token. Copy the oauth_token value again (make sure you are signed in on soundcloud.com).' };
+    }
+    if (!res.ok) {
+      log(`[TokenLogin] Token check returned HTTP ${res.status}, accepting token without verification`);
+      return { valid: true, unverified: true };
+    }
+    const me = await res.json().catch(() => ({}));
+    return { valid: true, username: me.username || me.permalink || '' };
+  } catch (err) {
+    log(`[TokenLogin] Token check failed (${err.message}), accepting token without verification`);
+    return { valid: true, unverified: true };
+  }
+}
+
+async function applySoundCloudToken(token) {
+  const ses = session.defaultSession;
+  // Drop any old/expired token cookies (host-only or domain) before setting the new one
+  try {
+    const old = await ses.cookies.get({ name: SC_AUTH_COOKIE });
+    for (const c of old) {
+      const domain = (c.domain || '').replace(/^\./, '');
+      if (domain === 'soundcloud.com' || domain.endsWith('.soundcloud.com')) {
+        await ses.cookies.remove(`https://${domain}${c.path || '/'}`, c.name).catch(() => {});
+      }
+    }
+  } catch (e) {}
+
+  await ses.cookies.set({
+    url: 'https://soundcloud.com',
+    domain: '.soundcloud.com',
+    path: '/',
+    name: SC_AUTH_COOKIE,
+    value: token,
+    secure: true,
+    httpOnly: false,
+    sameSite: 'lax',
+    expirationDate: Math.floor(Date.now() / 1000) + 365 * 24 * 60 * 60
+  });
+  await ses.cookies.flushStore().catch(() => {});
+}
+
+function openTokenLoginWindow() {
+  if (tokenLoginWindow && !tokenLoginWindow.isDestroyed()) {
+    tokenLoginWindow.show();
+    tokenLoginWindow.focus();
+    return;
+  }
+  tokenLoginWindow = new BrowserWindow({
+    width: 560,
+    height: 540,
+    resizable: false,
+    minimizable: false,
+    maximizable: false,
+    parent: mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined,
+    modal: true,
+    show: false,
+    icon: appIcon,
+    title: 'Sign in from browser',
+    backgroundColor: '#121212',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'token-login-preload.js'),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      // Separate in-memory session: this page needs no cookies and must not touch SoundCloud's
+      partition: 'token-login'
+    }
+  });
+  tokenLoginWindow.setMenu(null);
+  tokenLoginWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  tokenLoginWindow.webContents.on('will-navigate', (e) => e.preventDefault());
+  tokenLoginWindow.once('ready-to-show', () => tokenLoginWindow && tokenLoginWindow.show());
+  tokenLoginWindow.on('closed', () => { tokenLoginWindow = null; });
+  tokenLoginWindow.loadFile(path.join(__dirname, 'token-login.html'));
+}
+
+function isFromTokenLoginWindow(event) {
+  return Boolean(tokenLoginWindow && !tokenLoginWindow.isDestroyed() &&
+    event.sender === tokenLoginWindow.webContents);
+}
+
+ipcMain.handle('token-login:submit', async (event, rawToken) => {
+  if (!isFromTokenLoginWindow(event)) return { ok: false, error: 'Not allowed' };
+  const token = normalizeSoundCloudToken(rawToken);
+  // SoundCloud tokens look like "2-123456-123456789-AbCdEfGh123"
+  if (!/^[A-Za-z0-9._-]{10,200}$/.test(token)) {
+    return { ok: false, error: 'This does not look like an oauth_token value. Copy only the Value column of the cookie.' };
+  }
+  const check = await verifySoundCloudToken(token);
+  if (!check.valid) {
+    log('[TokenLogin] Token rejected by SoundCloud');
+    return { ok: false, error: check.error };
+  }
+  try {
+    await applySoundCloudToken(token);
+  } catch (err) {
+    log(`[TokenLogin] Failed to store token cookie: ${err.message}`);
+    return { ok: false, error: `Could not save the session: ${err.message}` };
+  }
+  log(`[TokenLogin] Session imported${check.unverified ? ' (unverified)' : ''}`);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL('https://soundcloud.com/discover', { userAgent: CHROME_USER_AGENT });
+  }
+  return { ok: true, username: check.username || '' };
+});
+
+ipcMain.on('token-login:open-browser', (event) => {
+  if (!isFromTokenLoginWindow(event)) return;
+  openExternalSafe('https://soundcloud.com/signin');
+});
+
+ipcMain.on('token-login:close', (event) => {
+  if (!isFromTokenLoginWindow(event)) return;
+  tokenLoginWindow.close();
+});
+
 async function clearGoogleSignInData() {
   const ses = session.defaultSession;
   let removed = 0;
@@ -908,6 +1060,10 @@ function createWindow() {
         },
         { type: 'separator' },
         {
+          label: 'Sign in from Browser (Paste Token)...',
+          click: () => openTokenLoginWindow()
+        },
+        {
           label: 'Fix Google Sign-In (Clear Google Data)...',
           click: async () => {
             const { response } = await dialog.showMessageBox(mainWindow, {
@@ -1046,6 +1202,7 @@ app.whenReady().then(() => {
     // real Chrome always sends them over HTTPS, and stripping them (or letting their version
     // differ from the UA) is exactly what makes Google flag the browser as "not secure".
     details.requestHeaders['User-Agent'] = CHROME_USER_AGENT;
+    rememberSoundCloudClientId(details.url);
     callback({ cancel: false, requestHeaders: details.requestHeaders });
   });
 
