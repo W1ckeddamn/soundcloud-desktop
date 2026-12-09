@@ -21,6 +21,7 @@ const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, globalShort
 const path = require('path');
 const fs = require('fs');
 const discordRPC = require('./discord-rpc');
+const browserLogin = require('./browser-login');
 
 // Set Windows AppUserModelId for taskbar grouping and thumbnail toolbar
 app.setAppUserModelId('com.soundcloud.desktop');
@@ -742,6 +743,62 @@ ipcMain.handle('token-login:submit', async (event, rawToken) => {
   return { ok: true, username: check.username || '' };
 });
 
+// "Sign in with Browser": token arrives from the bookmarklet via the local server
+async function handleBrowserLoginToken(rawToken) {
+  const token = normalizeSoundCloudToken(rawToken);
+  if (!/^[A-Za-z0-9._-]{10,200}$/.test(token)) {
+    return { ok: false, error: 'The received value does not look like a SoundCloud session token.' };
+  }
+  const check = await verifySoundCloudToken(token);
+  if (!check.valid) {
+    log('[BrowserLogin] Token rejected by SoundCloud');
+    return { ok: false, error: 'SoundCloud rejected this session. Sign in again on soundcloud.com and click the bookmark again.' };
+  }
+
+  // Bring the app to the front and let the user confirm the account. This is what stops
+  // another website from silently logging the app into someone else's account.
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    showWindowFromTray();
+  }
+  const who = check.username ? `as ${check.username}` : '(account name could not be checked)';
+  const { response } = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+    type: 'question',
+    buttons: ['Sign in', 'Cancel'],
+    defaultId: 0,
+    cancelId: 1,
+    title: 'Sign in with Browser',
+    message: `Sign in to SoundCloud Desktop ${who}?`,
+    detail: 'The session was sent from your web browser. Only continue if you just clicked the "→ SoundCloud Desktop" bookmark yourself.'
+  });
+  if (response !== 0) {
+    log('[BrowserLogin] Sign-in cancelled by user');
+    return { ok: false, error: 'Sign-in was cancelled in the app.' };
+  }
+
+  try {
+    await applySoundCloudToken(token);
+  } catch (err) {
+    log(`[BrowserLogin] Failed to store token cookie: ${err.message}`);
+    return { ok: false, error: `The app could not save the session: ${err.message}` };
+  }
+  log(`[BrowserLogin] Session imported${check.unverified ? ' (unverified)' : ''}`);
+  if (tokenLoginWindow && !tokenLoginWindow.isDestroyed()) tokenLoginWindow.close();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.loadURL('https://soundcloud.com/discover', { userAgent: CHROME_USER_AGENT });
+  }
+  return { ok: true, username: check.username || '' };
+}
+
+async function startBrowserLogin() {
+  try {
+    const url = await browserLogin.start({ onToken: handleBrowserLoginToken, log });
+    await shell.openExternal(url);
+  } catch (err) {
+    log(`[BrowserLogin] Failed to start: ${err.message}`);
+    dialog.showErrorBox('Sign in with Browser', `Could not start browser sign-in: ${err.message}\n\nUse Account > Sign in from Browser (Paste Token) instead.`);
+  }
+}
+
 ipcMain.on('token-login:open-browser', (event) => {
   if (!isFromTokenLoginWindow(event)) return;
   openExternalSafe('https://soundcloud.com/signin');
@@ -1060,6 +1117,10 @@ function createWindow() {
         },
         { type: 'separator' },
         {
+          label: 'Sign in with Browser (Google Works There)...',
+          click: () => startBrowserLogin()
+        },
+        {
           label: 'Sign in from Browser (Paste Token)...',
           click: () => openTokenLoginWindow()
         },
@@ -1245,6 +1306,7 @@ app.whenReady().then(() => {
 });
 
 app.on('will-quit', () => {
+  try { browserLogin.stop(); } catch (e) {}
   log(`[EVENT] app will-quit fired`);
   try { discordRPC.destroy(); } catch (e) {}
   globalShortcut.unregisterAll();
