@@ -627,6 +627,26 @@ function normalizeSoundCloudToken(raw) {
   return t;
 }
 
+// SoundCloud stores the token in the cookie verbatim (no encoding), and its format has
+// changed over time (old "2-123456-..." tokens, newer long JWT-like ones), so only reject
+// what can't be a cookie value at all: whitespace, ; , " \ and non-ASCII characters.
+function isPlausibleSoundCloudToken(token) {
+  return typeof token === 'string' &&
+    token.length >= 10 && token.length <= 8192 &&
+    /^[\x21-\x7e]+$/.test(token) &&
+    !/[;,"\\]/.test(token);
+}
+
+// Log only the shape of a rejected value (never the value itself)
+function describeTokenShape(token) {
+  const s = String(token || '');
+  const odd = [...new Set(s.replace(/[A-Za-z0-9._-]/g, ''))].map(c => {
+    const code = c.charCodeAt(0);
+    return code > 0x20 && code < 0x7f ? c : `U+${code.toString(16).toUpperCase().padStart(4, '0')}`;
+  });
+  return `length=${s.length}, other chars=[${odd.join(' ')}]`;
+}
+
 async function verifySoundCloudToken(token) {
   const url = new URL('https://api-v2.soundcloud.com/me');
   if (lastSoundCloudClientId) url.searchParams.set('client_id', lastSoundCloudClientId);
@@ -664,8 +684,9 @@ async function applySoundCloudToken(token) {
   } catch (e) {}
 
   await ses.cookies.set({
+    // Host-only cookie on soundcloud.com, exactly like the website sets it
+    // (domainStrict), so signing out on the site removes it as well
     url: 'https://soundcloud.com',
-    domain: '.soundcloud.com',
     path: '/',
     name: SC_AUTH_COOKIE,
     value: token,
@@ -722,7 +743,8 @@ ipcMain.handle('token-login:submit', async (event, rawToken) => {
   if (!isFromTokenLoginWindow(event)) return { ok: false, error: 'Not allowed' };
   const token = normalizeSoundCloudToken(rawToken);
   // SoundCloud tokens look like "2-123456-123456789-AbCdEfGh123"
-  if (!/^[A-Za-z0-9._-]{10,200}$/.test(token)) {
+  if (!isPlausibleSoundCloudToken(token)) {
+    log(`[TokenLogin] Rejected pasted value: ${describeTokenShape(token)}`);
     return { ok: false, error: 'This does not look like an oauth_token value. Copy only the Value column of the cookie.' };
   }
   const check = await verifySoundCloudToken(token);
@@ -746,7 +768,8 @@ ipcMain.handle('token-login:submit', async (event, rawToken) => {
 // "Sign in with Browser": token arrives from the bookmarklet via the local server
 async function handleBrowserLoginToken(rawToken) {
   const token = normalizeSoundCloudToken(rawToken);
-  if (!/^[A-Za-z0-9._-]{10,200}$/.test(token)) {
+  if (!isPlausibleSoundCloudToken(token)) {
+    log(`[BrowserLogin] Rejected received value: ${describeTokenShape(token)}`);
     return { ok: false, error: 'The received value does not look like a SoundCloud session token.' };
   }
   const check = await verifySoundCloudToken(token);
