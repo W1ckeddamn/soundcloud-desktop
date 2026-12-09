@@ -17,7 +17,7 @@ if (!electron || typeof electron === 'string' || !electron.app) {
   return;
 }
 
-const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, globalShortcut, session, screen, dialog } = electron;
+const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, globalShortcut, session, screen, dialog, webFrameMain } = electron;
 const path = require('path');
 const fs = require('fs');
 const discordRPC = require('./discord-rpc');
@@ -535,6 +535,14 @@ function setupAuthPopup(popupWin) {
     if (isAuthProviderUrl(url)) {
       if (!visitedAuthProvider) log(`[Auth] Popup reached auth provider: ${getHostname(url)}${safePath(url)} (${how})`);
       visitedAuthProvider = true;
+      // Google's "This browser or app may not be secure" page: sign-in inside the app is
+      // impossible, so close the popup and offer to continue in the web browser instead.
+      if (isGoogleRejectedUrl(url)) {
+        finished = true;
+        log('[Auth] Google rejected in-app sign-in, offering browser sign-in');
+        setImmediate(() => { if (!popupWin.isDestroyed()) popupWin.close(); });
+        offerBrowserLoginAfterGoogleRejection();
+      }
       return;
     }
     // The OAuth flow finished but the callback could not hand the result back to the
@@ -812,6 +820,82 @@ async function handleBrowserLoginToken(rawToken) {
   return { ok: true, username: check.username || '' };
 }
 
+// accounts.google.com/v3/signin/rejected (and older /signin/rejected)
+function isGoogleRejectedUrl(url) {
+  return hostMatches(url, ['accounts.google.com']) && /\/signin\/rejected/i.test(safePath(url));
+}
+
+let googleRejectionDialogOpen = false;
+async function offerBrowserLoginAfterGoogleRejection() {
+  if (googleRejectionDialogOpen) return;
+  googleRejectionDialogOpen = true;
+  try {
+    const { response } = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+      type: 'info',
+      buttons: ['Continue in Browser', 'Cancel'],
+      defaultId: 0,
+      cancelId: 1,
+      title: 'Google Sign-In',
+      message: "Google doesn't allow signing in inside desktop apps.",
+      detail: 'Sign in on soundcloud.com in your web browser (Continue with Google works there), ' +
+        'then send the session to SoundCloud Desktop with one click.'
+    });
+    if (response === 0) startBrowserLogin();
+  } finally {
+    googleRejectionDialogOpen = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// "Continue with Google in browser" button inside SoundCloud's own sign-in dialog
+// ---------------------------------------------------------------------------
+let signInButtonScript = '';
+try {
+  signInButtonScript = fs.readFileSync(path.join(__dirname, 'inject', 'signin-browser-button.js'), 'utf8');
+} catch (err) {
+  log(`[SignInButton] Could not load inject script: ${err.message}`);
+}
+
+function isSoundCloudSignInUrl(url) {
+  return hostMatches(url, ['secure.soundcloud.com']) && /^\/(web-auth|signin)/i.test(safePath(url));
+}
+
+// Resolves when the injected button is clicked. The frame runs in its own (cross-origin)
+// process, so the click is reported as the result of a script *we* run in that exact frame:
+// no other page or frame can fake it.
+const WAIT_FOR_CLICK_SCRIPT = 'new Promise(resolve => { window.__scDesktopNotify = () => resolve("clicked"); })';
+
+async function waitForSignInButtonClicks(frame) {
+  while (true) {
+    let result;
+    try {
+      result = await frame.executeJavaScript(WAIT_FOR_CLICK_SCRIPT);
+    } catch (e) {
+      return; // frame navigated away or was destroyed
+    }
+    if (result !== 'clicked') return;
+    log('[SignInButton] "Continue with Google in browser" clicked');
+    startBrowserLogin();
+  }
+}
+
+function setupSignInButtonInjection(contents) {
+  if (!signInButtonScript) return;
+
+  contents.on('did-frame-finish-load', async (event, isMainFrame, frameProcessId, frameRoutingId) => {
+    let frame = null;
+    try { frame = webFrameMain.fromId(frameProcessId, frameRoutingId); } catch (e) {}
+    if (!frame || !isSoundCloudSignInUrl(frame.url)) return;
+    try {
+      const injected = await frame.executeJavaScript(signInButtonScript);
+      // The script returns true only the first time it runs in a document
+      if (injected === true) waitForSignInButtonClicks(frame);
+    } catch (err) {
+      log(`[SignInButton] Injection failed: ${err.message}`);
+    }
+  });
+}
+
 async function startBrowserLogin() {
   try {
     const url = await browserLogin.start({ onToken: handleBrowserLoginToken, log });
@@ -922,6 +1006,8 @@ function createWindow() {
     openExternalSafe(url);
     return { action: 'deny' };
   });
+
+  setupSignInButtonInjection(mainWindow.webContents);
 
   mainWindow.webContents.on('did-create-window', (popupWin) => {
     setupAuthPopup(popupWin);
