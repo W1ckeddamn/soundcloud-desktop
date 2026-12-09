@@ -2,7 +2,12 @@ const DiscordRPC = require('discord-rpc');
 const path = require('path');
 const fs = require('fs');
 
-const logFile = path.join(__dirname, '..', 'launch.log');
+const { app } = require('electron');
+
+// Same location as main.js: user data folder when packaged (app.asar is read-only)
+const logFile = app && app.isPackaged
+  ? path.join(app.getPath('userData'), 'launch.log')
+  : path.join(__dirname, '..', 'launch.log');
 function log(msg) {
   try {
     fs.appendFile(logFile, `[${new Date().toISOString()}] [Discord RPC] ${msg}\n`, () => {});

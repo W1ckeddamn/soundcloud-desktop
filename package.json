@@ -6,7 +6,7 @@
   "scripts": {
     "start": "electron .",
     "build:assets": "node scripts/generate-assets.js && node scripts/convert-thumbar-ico.js",
-    "dist": "electron-packager . SoundCloud --platform=win32 --arch=x64 --icon=assets/icon.ico --out=dist --overwrite --prune=true",
+    "dist": "electron-packager . SoundCloud --platform=win32 --arch=x64 --icon=assets/icon.ico --out=dist --overwrite --prune=true --ignore=\"^/(launch\\.log|run\\.bat|TaskbarBridgeTest\\.dll|__pycache__|scripts|dist)\"",
     "test": "node scripts/generate-assets.js"
   },
   "keywords": [

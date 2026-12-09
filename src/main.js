@@ -29,10 +29,18 @@ app.setAppUserModelId('com.soundcloud.desktop');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
-// Mask automation signals (prevents Google from detecting embedded automation context)
-app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
+// AutomationControlled: mask automation signals (prevents Google from detecting embedded automation context).
+// WebAuth: disable the WebAuthn API (PublicKeyCredential). Otherwise Google starts a passkey /
+// security-key sign-in that Electron hands to Windows, which pops up the system
+// "Windows Security - insert your security key into the USB port" dialog over and over.
+// Without WebAuthn Google falls back to password / phone prompt / other 2FA methods.
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled,WebAuth');
 
-const logFile = path.join(__dirname, '..', 'launch.log');
+// In a packaged build __dirname is inside the read-only app.asar, so log to the user data folder
+// (%APPDATA%\soundcloud-desktop\launch.log). In development keep the log next to the project.
+const logFile = app.isPackaged
+  ? path.join(app.getPath('userData'), 'launch.log')
+  : path.join(__dirname, '..', 'launch.log');
 function log(msg) {
   const line = `[${new Date().toISOString()}] ${msg}\n`;
   try {
@@ -524,7 +532,7 @@ function setupAuthPopup(popupWin) {
   const trackUrl = (url, how) => {
     if (finished || popupWin.isDestroyed()) return;
     if (isAuthProviderUrl(url)) {
-      if (!visitedAuthProvider) log(`[Auth] Popup reached auth provider: ${getHostname(url)} (${how})`);
+      if (!visitedAuthProvider) log(`[Auth] Popup reached auth provider: ${getHostname(url)}${safePath(url)} (${how})`);
       visitedAuthProvider = true;
       return;
     }
