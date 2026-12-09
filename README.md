@@ -47,7 +47,7 @@ A standalone Windows desktop client for SoundCloud built on Electron. It provide
 
 ### Authentication and Navigation Handling
 - Internal popup window management for third-party OAuth providers:
-  - Google Sign-In (configured with sanitized request headers and user agent fallback to prevent embedded browser blocks)
+  - Google Sign-In: Chrome User-Agent generated from the embedded Chromium version, so it always matches the `Sec-CH-UA` client hints (a mismatch makes Google reject sign-in as "not secure"); the popup closes itself and the main window reloads once sign-in finishes; **Account → Fix Google Sign-In** clears stuck Google login data
   - Facebook Login
   - Apple ID
 - Explicit handling of internal and protocol-less requests (`about:blank`, `blob:`, `javascript:`) to eliminate external application handler prompts.

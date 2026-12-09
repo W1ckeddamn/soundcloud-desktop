@@ -17,7 +17,7 @@ if (!electron || typeof electron === 'string' || !electron.app) {
   return;
 }
 
-const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, globalShortcut, session, screen } = electron;
+const { app, BrowserWindow, Menu, Tray, nativeImage, shell, ipcMain, globalShortcut, session, screen, dialog } = electron;
 const path = require('path');
 const fs = require('fs');
 const discordRPC = require('./discord-rpc');
@@ -60,9 +60,68 @@ if (!isSingleInstance) {
   process.exit(0);
 }
 
-// Clean standard Chrome User-Agent matching modern desktop Chrome on Windows 10/11
-// Removing any Electron or custom token prevents Google from returning 'disallowed_useragent'
-const CHROME_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+// Clean standard Chrome User-Agent built from the REAL embedded Chromium version.
+// Removing the Electron token prevents Google from returning 'disallowed_useragent'.
+// The major version MUST match the engine: Chromium also sends Sec-CH-UA client hints and
+// exposes navigator.userAgentData with the real version, and Google rejects sign-in
+// ("This browser or app may not be secure") when the UA string and client hints disagree.
+// Chrome itself sends a reduced UA ("Chrome/<major>.0.0.0"), so we do the same.
+const CHROME_MAJOR = String(process.versions.chrome || '').split('.')[0] || '130';
+const CHROME_USER_AGENT = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_MAJOR}.0.0.0 Safari/537.36`;
+
+// Hosts that are allowed to load inside the app (SoundCloud itself + OAuth providers).
+// Matching is done on the parsed hostname, not on a substring of the whole URL,
+// so "https://evil.example/?next=google.com" is not treated as Google.
+const SOUNDCLOUD_DOMAINS = ['soundcloud.com', 'sndcdn.com', 'soundcloud.cloud'];
+const AUTH_PROVIDER_DOMAINS = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'google.com',
+  'gstatic.com',
+  'googleusercontent.com',
+  'appleid.apple.com',
+  'apple.com',
+  'facebook.com',
+  'fb.com'
+];
+const GOOGLE_AUTH_COOKIE_DOMAINS = ['google.com', 'youtube.com', 'googleusercontent.com'];
+
+function getHostname(url) {
+  try {
+    return new URL(url).hostname.toLowerCase();
+  } catch (e) {
+    return '';
+  }
+}
+
+function hostMatches(url, domains) {
+  const host = getHostname(url);
+  if (!host) return false;
+  return domains.some(d => host === d || host.endsWith('.' + d));
+}
+
+const isSoundCloudUrl = (url) => hostMatches(url, SOUNDCLOUD_DOMAINS);
+const isAuthProviderUrl = (url) => hostMatches(url, AUTH_PROVIDER_DOMAINS);
+const isInAppUrl = (url) => isSoundCloudUrl(url) || isAuthProviderUrl(url);
+const isInternalUrl = (url) => !url || url.startsWith('about:') || url.startsWith('javascript:') || url.startsWith('blob:');
+
+// SoundCloud's own sign-in / OAuth callback hosts (these must stay inside the popup)
+const SOUNDCLOUD_AUTH_HOSTS = ['secure.soundcloud.com', 'api-auth.soundcloud.com', 'api.soundcloud.com', 'w.soundcloud.com'];
+function isSoundCloudMainSiteUrl(url) {
+  const host = getHostname(url);
+  if (!isSoundCloudUrl(url)) return false;
+  return !SOUNDCLOUD_AUTH_HOSTS.includes(host) && !/^\/(signin|connect|oauth|login)/i.test(safePath(url));
+}
+
+function safePath(url) {
+  try { return new URL(url).pathname; } catch (e) { return ''; }
+}
+
+function openExternalSafe(url) {
+  if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
+    shell.openExternal(url).catch(err => log(`[Nav] openExternal failed: ${err.message}`));
+  }
+}
 
 // Set global user agent fallback
 app.userAgentFallback = CHROME_USER_AGENT;
@@ -393,6 +452,172 @@ function updateTray(force = false) {
   tray.setContextMenu(contextMenu);
 }
 
+// ---------------------------------------------------------------------------
+// OAuth popup handling (Google / Apple / Facebook sign-in)
+// ---------------------------------------------------------------------------
+let lastMainNavigationAt = 0;
+const SC_AUTH_COOKIE = 'oauth_token';
+
+function getPopupWindowOptions() {
+  const parent = mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined;
+  return {
+    width: 520,
+    height: 700,
+    minWidth: 400,
+    minHeight: 500,
+    icon: appIcon,
+    autoHideMenuBar: true,
+    backgroundColor: '#ffffff',
+    // Keep the sign-in popup above the main window so it can't get "lost" behind it
+    parent,
+    modal: false,
+    show: true,
+    webPreferences: {
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+      webSecurity: true
+    }
+  };
+}
+
+async function hasSoundCloudAuthCookie() {
+  try {
+    const cookies = await session.defaultSession.cookies.get({ domain: 'soundcloud.com', name: SC_AUTH_COOKIE });
+    return cookies.some(c => c.value);
+  } catch (e) {
+    return false;
+  }
+}
+
+function reloadMainWindowAfterLogin(reason) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const closedAt = Date.now();
+  // Give SoundCloud a moment to pick up the new session itself; reload only if it didn't
+  setTimeout(() => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (lastMainNavigationAt > closedAt) {
+      log(`[Auth] Main window already navigated after login (${reason}), no reload needed`);
+      return;
+    }
+    log(`[Auth] Reloading main window after login (${reason})`);
+    const current = mainWindow.webContents.getURL();
+    if (isSoundCloudMainSiteUrl(current)) {
+      mainWindow.webContents.reload();
+    } else {
+      mainWindow.loadURL('https://soundcloud.com/discover', { userAgent: CHROME_USER_AGENT });
+    }
+  }, 1500);
+}
+
+function setupAuthPopup(popupWin) {
+  try { popupWin.setIcon(appIcon); } catch (e) {}
+
+  const wc = popupWin.webContents;
+  wc.setUserAgent(CHROME_USER_AGENT);
+
+  let visitedAuthProvider = false;
+  let finished = false;
+  let hadAuthCookieBefore = null;
+  hasSoundCloudAuthCookie().then(v => { hadAuthCookieBefore = v; });
+
+  const trackUrl = (url, how) => {
+    if (finished || popupWin.isDestroyed()) return;
+    if (isAuthProviderUrl(url)) {
+      if (!visitedAuthProvider) log(`[Auth] Popup reached auth provider: ${getHostname(url)} (${how})`);
+      visitedAuthProvider = true;
+      return;
+    }
+    // The OAuth flow finished but the callback could not hand the result back to the
+    // opener (e.g. opener severed by COOP) and SoundCloud loaded its main site inside the popup.
+    // The session cookie is already set, so close the popup and refresh the main window.
+    if (visitedAuthProvider && isSoundCloudMainSiteUrl(url)) {
+      finished = true;
+      log(`[Auth] Popup landed on SoundCloud main site after sign-in, closing it`);
+      setImmediate(() => { if (!popupWin.isDestroyed()) popupWin.close(); });
+    }
+  };
+
+  wc.on('did-navigate', (e, url) => trackUrl(url, 'navigate'));
+  wc.on('did-redirect-navigation', (e, url) => trackUrl(url, 'redirect'));
+  wc.on('did-navigate-in-page', (e, url) => trackUrl(url, 'in-page'));
+
+  wc.on('did-fail-load', (e, code, desc, url, isMainFrame) => {
+    // -3 = ERR_ABORTED (normal when a navigation is superseded / window closes)
+    if (isMainFrame && code !== -3) {
+      log(`[Auth] Popup failed to load ${getHostname(url)}: ${code} ${desc}`);
+    }
+  });
+
+  wc.on('render-process-gone', (e, details) => {
+    log(`[Auth] Popup renderer gone: ${details.reason}`);
+  });
+
+  // Nested popups (e.g. "Use another account", Google consent dialogs)
+  wc.setWindowOpenHandler(({ url }) => {
+    if (isInternalUrl(url) || isInAppUrl(url)) {
+      return { action: 'allow', overrideBrowserWindowOptions: getPopupWindowOptions() };
+    }
+    openExternalSafe(url);
+    return { action: 'deny' };
+  });
+  wc.on('did-create-window', (child) => setupAuthPopup(child));
+
+  // Links like "Privacy policy" / "Help" inside the provider page go to the real browser
+  wc.on('will-navigate', (event, url) => {
+    if (isInternalUrl(url) || isInAppUrl(url)) return;
+    event.preventDefault();
+    openExternalSafe(url);
+  });
+
+  // Simple context menu so a stuck sign-in page can be reloaded / inspected
+  wc.on('context-menu', () => {
+    Menu.buildFromTemplate([
+      { label: 'Back', enabled: wc.navigationHistory.canGoBack(), click: () => wc.navigationHistory.goBack() },
+      { label: 'Reload', click: () => wc.reload() },
+      { type: 'separator' },
+      { label: 'Inspect (DevTools)', click: () => wc.openDevTools({ mode: 'detach' }) }
+    ]).popup({ window: popupWin });
+  });
+
+  popupWin.on('closed', async () => {
+    if (!visitedAuthProvider) return;
+    const hasCookieNow = await hasSoundCloudAuthCookie();
+    log(`[Auth] Sign-in popup closed (auth cookie before=${hadAuthCookieBefore}, now=${hasCookieNow})`);
+    if (hasCookieNow && hadAuthCookieBefore === false) {
+      reloadMainWindowAfterLogin('popup closed with new session');
+    } else if (!hasCookieNow) {
+      log('[Auth] Popup closed without a SoundCloud session (cancelled or blocked by provider)');
+    }
+  });
+}
+
+async function clearGoogleSignInData() {
+  const ses = session.defaultSession;
+  let removed = 0;
+  try {
+    const all = await ses.cookies.get({});
+    for (const c of all) {
+      const domain = (c.domain || '').replace(/^\./, '');
+      if (!GOOGLE_AUTH_COOKIE_DOMAINS.some(d => domain === d || domain.endsWith('.' + d))) continue;
+      const url = `http${c.secure ? 's' : ''}://${domain}${c.path || '/'}`;
+      try {
+        await ses.cookies.remove(url, c.name);
+        removed++;
+      } catch (e) {}
+    }
+    await ses.clearStorageData({
+      origins: ['https://accounts.google.com', 'https://www.google.com', 'https://accounts.youtube.com'],
+      storages: ['cookies', 'localstorage', 'indexdb', 'serviceworkers', 'cachestorage']
+    });
+  } catch (err) {
+    log(`[Auth] Failed to clear Google sign-in data: ${err.message}`);
+    throw err;
+  }
+  log(`[Auth] Cleared Google sign-in data (${removed} cookies)`);
+  return removed;
+}
+
 function createWindow() {
   log(`createWindow() called`);
   const bounds = appSettings.windowBounds || { width: 1280, height: 860 };
@@ -449,105 +674,29 @@ function createWindow() {
 
   // External link and OAuth popup handling
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    // Never pass internal/about/blob/javascript URLs to shell.openExternal
-    if (!url || url === 'about:blank' || url.startsWith('about:') || url.startsWith('javascript:') || url.startsWith('blob:')) {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          width: 520,
-          height: 680,
-          minWidth: 400,
-          minHeight: 500,
-          icon: appIcon,
-          autoHideMenuBar: true,
-          backgroundColor: '#121212',
-          webPreferences: {
-            nodeIntegration: false,
-            contextIsolation: true,
-            sandbox: true,
-            webSecurity: true
-          }
-        }
-      };
+    // about:blank popups are used by OAuth flows (window.open() then location = provider URL)
+    if (isInternalUrl(url) || isInAppUrl(url)) {
+      log(`[Auth] Opening in-app popup: ${isInternalUrl(url) ? (url || '(empty)') : getHostname(url)}`);
+      return { action: 'allow', overrideBrowserWindowOptions: getPopupWindowOptions() };
     }
-
-    const isAuthOrApp =
-      url.includes('soundcloud.com') ||
-      url.includes('sndcdn.com') ||
-      url.includes('accounts.google.com') ||
-      url.includes('google.com') ||
-      url.includes('appleid.apple.com') ||
-      url.includes('apple.com') ||
-      url.includes('facebook.com') ||
-      url.includes('fb.com');
-
-    if (isAuthOrApp) {
-      return {
-        action: 'allow',
-        overrideBrowserWindowOptions: {
-          width: 520,
-          height: 680,
-          minWidth: 400,
-          minHeight: 500,
-          icon: appIcon,
-          autoHideMenuBar: true,
-          backgroundColor: '#121212',
-          webPreferences: {
-            nodeIntegration: false,
-            contextIsolation: true,
-            sandbox: true,
-            webSecurity: true
-          }
-        }
-      };
-    }
-
-    // Only open actual external http/https links in the system browser
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      shell.openExternal(url);
-    }
+    openExternalSafe(url);
     return { action: 'deny' };
   });
 
   mainWindow.webContents.on('did-create-window', (popupWin) => {
-    try {
-      popupWin.setIcon(appIcon);
-    } catch (e) {}
-
-    popupWin.webContents.setUserAgent(CHROME_USER_AGENT);
-
-    popupWin.webContents.setWindowOpenHandler(({ url }) => {
-      if (!url || url.startsWith('about:') || url.startsWith('javascript:') || url.startsWith('blob:') ||
-          url.includes('facebook.com') || url.includes('google.com') || url.includes('soundcloud.com') || url.includes('apple.com')) {
-        return { action: 'allow' };
-      }
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        shell.openExternal(url);
-      }
-      return { action: 'deny' };
-    });
+    setupAuthPopup(popupWin);
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    if (!url || url.startsWith('about:') || url.startsWith('javascript:') || url.startsWith('blob:')) {
-      return;
-    }
+    if (isInternalUrl(url) || isInAppUrl(url)) return;
+    event.preventDefault();
+    openExternalSafe(url);
+  });
 
-    const isAllowed =
-      url.includes('soundcloud.com') ||
-      url.includes('sndcdn.com') ||
-      url.includes('accounts.google.com') ||
-      url.includes('google.com') ||
-      url.includes('appleid.apple.com') ||
-      url.includes('apple.com') ||
-      url.includes('facebook.com') ||
-      url.includes('fb.com');
-
-    if (!isAllowed) {
-      event.preventDefault();
-      if (url.startsWith('http://') || url.startsWith('https://')) {
-        shell.openExternal(url);
-      }
+  mainWindow.webContents.on('did-navigate', (event, url) => {
+    lastMainNavigationAt = Date.now();
+    if (isAuthProviderUrl(url)) {
+      log(`[Auth] Main window navigated to auth provider: ${getHostname(url)}`);
     }
   });
 
@@ -739,6 +888,48 @@ function createWindow() {
       ]
     },
     {
+      label: 'Account',
+      submenu: [
+        {
+          label: 'Reload SoundCloud',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.loadURL('https://soundcloud.com/discover', { userAgent: CHROME_USER_AGENT });
+            }
+          }
+        },
+        { type: 'separator' },
+        {
+          label: 'Fix Google Sign-In (Clear Google Data)...',
+          click: async () => {
+            const { response } = await dialog.showMessageBox(mainWindow, {
+              type: 'question',
+              buttons: ['Clear', 'Cancel'],
+              defaultId: 0,
+              cancelId: 1,
+              title: 'Fix Google Sign-In',
+              message: 'Clear Google sign-in data?',
+              detail: 'Removes Google cookies and cached login state stored by this app. ' +
+                'Your SoundCloud session is not affected. Use this if "Continue with Google" ' +
+                'gets stuck, loops, or says the browser may not be secure.'
+            });
+            if (response !== 0) return;
+            try {
+              const n = await clearGoogleSignInData();
+              dialog.showMessageBox(mainWindow, {
+                type: 'info',
+                title: 'Fix Google Sign-In',
+                message: 'Google sign-in data cleared.',
+                detail: `${n} cookie(s) removed. Try "Continue with Google" again.`
+              });
+            } catch (err) {
+              dialog.showErrorBox('Fix Google Sign-In', `Failed to clear data: ${err.message}`);
+            }
+          }
+        }
+      ]
+    },
+    {
       label: 'Help',
       submenu: [
         {
@@ -843,13 +1034,10 @@ app.whenReady().then(() => {
 
   // Filter requests to remove any Electron / automation leaks
   session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    // Only the UA string is replaced. Sec-CH-UA* client hints are intentionally left as-is:
+    // real Chrome always sends them over HTTPS, and stripping them (or letting their version
+    // differ from the UA) is exactly what makes Google flag the browser as "not secure".
     details.requestHeaders['User-Agent'] = CHROME_USER_AGENT;
-    const url = details.url || '';
-    if (url.includes('accounts.google.com') || url.includes('google.com/signin') || url.includes('google.com/oauth')) {
-      delete details.requestHeaders['Sec-Ch-Ua'];
-      delete details.requestHeaders['Sec-Ch-Ua-Mobile'];
-      delete details.requestHeaders['Sec-Ch-Ua-Platform'];
-    }
     callback({ cancel: false, requestHeaders: details.requestHeaders });
   });
 
